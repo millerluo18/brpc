@@ -747,6 +747,22 @@ void Controller::Call::OnComplete(
             break;
         }
         // fall through
+    case CONNECTION_TYPE_MULTI:
+        if (sending_sock != NULL && (error_code == 0 || responded)) {
+            if (!sending_sock->is_read_progressive()) {
+                // Normally-read socket which will not be used after RPC ends,
+                // safe to return. Notice that Socket::is_read_progressive may
+                // differ from Controller::is_response_read_progressively()
+                // because RPC possibly ends before setting up the socket.
+                sending_sock->ReturnToMultiPool();
+            } else {
+                // Progressively-read socket. Should be returned when the read
+                // ends. The method handles the details.
+                sending_sock->OnProgressiveReadCompleted();
+            }
+            break;
+        }
+        // fall through
     case CONNECTION_TYPE_SHORT:
         if (sending_sock != NULL) {
             // Check the comment in CONNECTION_TYPE_POOLED branch.
@@ -1049,7 +1065,9 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         _current_call.sending_sock->set_preferred_index(_preferred_index);
     } else {
         int rc = 0;
-        if (_connection_type == CONNECTION_TYPE_POOLED) {
+        if (_connection_type == CONNECTION_TYPE_MULTI) {
+            rc = tmp_sock->GetMultiPooledSocket(&_current_call.sending_sock);
+        } else if (_connection_type == CONNECTION_TYPE_POOLED) {
             rc = tmp_sock->GetPooledSocket(&_current_call.sending_sock);
         } else if (_connection_type == CONNECTION_TYPE_SHORT) {
             rc = tmp_sock->GetShortSocket(&_current_call.sending_sock);

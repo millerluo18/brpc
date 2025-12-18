@@ -70,11 +70,11 @@ DEFINE_bool(log_idle_connection_close, false,
             "Print log when an idle connection is closed");
 BRPC_VALIDATE_GFLAG(log_idle_connection_close, PassValidate);
 
-DEFINE_int32(socket_recv_buffer_size, -1, 
+DEFINE_int32(socket_recv_buffer_size, -1,
             "Set the recv buffer size of socket if this value is positive");
 
 // Default value of SNDBUF is 2500000 on most machines.
-DEFINE_int32(socket_send_buffer_size, -1, 
+DEFINE_int32(socket_send_buffer_size, -1,
             "Set send buffer size of sockets if this value is positive");
 
 DEFINE_int32(ssl_bio_buffer_size, 16*1024, "Set buffer size for SSL read/write");
@@ -86,6 +86,12 @@ DEFINE_int64(socket_max_unwritten_bytes, 64 * 1024 * 1024,
 DEFINE_int32(max_connection_pool_size, 100,
              "Max number of pooled connections to a single endpoint");
 BRPC_VALIDATE_GFLAG(max_connection_pool_size, PassValidate);
+
+DEFINE_int32(gap_threshold_for_multiple_connections, 10,
+             "Max number of channel to a single connect");
+
+DEFINE_int32(max_connection_multiple_size, 10,
+             "Max number of connections to a single endpoint");
 
 DEFINE_int32(connect_timeout_as_unreachable, 3,
              "If the socket failed to connect due to ETIMEDOUT for so many "
@@ -111,14 +117,14 @@ public:
     // Get an address-able socket. If the pool is empty, create one.
     // Returns 0 on success.
     int GetSocket(SocketUniquePtr* ptr);
-    
+
     // Return a socket (which was returned by GetSocket) back to the pool,
     // if the pool is full, setfail the socket directly.
     void ReturnSocket(Socket* sock);
-    
+
     // Get all pooled sockets inside.
     void ListSockets(std::vector<SocketId>* list, size_t max_count);
-    
+
 private:
     // options used to create this instance
     SocketOptions _options;
@@ -127,6 +133,34 @@ private:
     butil::EndPoint _remote_side;
     butil::atomic<int> _numfree; // #free sockets in all sub pools.
     butil::atomic<int> _numinflight; // #inflight sockets in all sub pools.
+};
+
+class BAIDU_CACHELINE_ALIGNMENT SocketMultiPool {
+friend class Socket;
+public:
+    explicit SocketMultiPool(const SocketOptions& opt);
+    ~SocketMultiPool();
+
+    // Get an address-able socket. If the pool is empty, create one.
+    // Returns 0 on success.
+    int GetSocket(SocketUniquePtr* ptr);
+
+    // Return a socket (which was returned by GetSocket) back to the pool,
+    // if the pool is full, setfail the socket directly.
+    void ReturnSocket(Socket* sock);
+
+private:
+    // options used to create this instance
+    SocketOptions _options;
+    butil::Mutex _mutex;
+    std::vector<SocketId> _free_pool;
+    butil::EndPoint _remote_side;
+    butil::atomic<int> _numfree; // #free sockets in all sub pools.
+    butil::atomic<int> _numinflight; // #inflight sockets in all sub pools.
+    butil::atomic<SocketId> _lightest_sid;
+    butil::atomic<size_t> _num_created;      // 创建的连接数
+    std::vector<SocketId> _multiple;
+    butil::atomic<uint64_t> _rpc_count;     // 总请求数
 };
 
 // NOTE: sizeof of this class is 1200 bytes. If we have 10K sockets, total
@@ -166,7 +200,9 @@ public:
     // which has the disadvantage that accesses to different pools contend
     // with each other.
     butil::atomic<SocketPool*> socket_pool;
-    
+
+    butil::atomic<SocketMultiPool*> multi_socket_pool;
+
     // The socket newing this object.
     SocketId creator_socket_id;
 
@@ -237,7 +273,7 @@ void Socket::SharedPart::UpdateStatsEverySecond(int64_t now_ms) {
     stat->in_num_messages_s = in_nmsg - stat->last_in_num_messages;
     stat->out_size_s = out_sz - stat->last_out_size;
     stat->out_num_messages_s = out_nmsg - stat->last_out_num_messages;
-    
+
     stat->last_in_size = in_sz;
     stat->last_in_num_messages = in_nmsg;
     stat->last_out_size = out_sz;
@@ -299,12 +335,12 @@ const uint32_t MAX_PIPELINED_COUNT = 32768;
 
 struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     static WriteRequest* const UNCONNECTED;
-    
+
     butil::IOBuf data;
     WriteRequest* next;
     bthread_id_t id_wait;
     Socket* socket;
-    
+
     uint32_t pipelined_count() const {
         return (_pc_and_udmsg >> 48) & 0x7FFF;
     }
@@ -345,7 +381,7 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
 
     // Register pipelined_count and user_message
     void Setup(Socket* s);
-    
+
 private:
     uint64_t _pc_and_udmsg;
 };
@@ -399,7 +435,7 @@ public:
             timer_id = 0;
         }
     }
-    
+
     void BeforeRecycle(Socket*) {
         // Recycle itself
         delete this;
@@ -454,6 +490,7 @@ Socket::Socket(Forbidden)
     , _write_head(NULL)
     , _stream_set(NULL)
     , _ninflight_app_health_check(0)
+    , _rpc_count(0)
 {
     CreateVarsOnce();
     pthread_mutex_init(&_id_wait_list_mutex, NULL);
@@ -554,7 +591,7 @@ int Socket::ResetFileDescriptor(int fd) {
         int buff_size = FLAGS_socket_send_buffer_size;
         socklen_t size = sizeof(buff_size);
         if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buff_size, size) != 0) {
-            PLOG(FATAL) << "Fail to set sndbuf of fd=" << fd << " to " 
+            PLOG(FATAL) << "Fail to set sndbuf of fd=" << fd << " to "
                         << buff_size;
         }
     }
@@ -563,14 +600,14 @@ int Socket::ResetFileDescriptor(int fd) {
         int buff_size = FLAGS_socket_recv_buffer_size;
         socklen_t size = sizeof(buff_size);
         if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buff_size, size) != 0) {
-            PLOG(FATAL) << "Fail to set rcvbuf of fd=" << fd << " to " 
+            PLOG(FATAL) << "Fail to set rcvbuf of fd=" << fd << " to "
                         << buff_size;
         }
     }
 
     if (_on_edge_triggered_events) {
         if (GetGlobalEventDispatcher(fd).AddConsumer(id(), fd) != 0) {
-            PLOG(ERROR) << "Fail to add SocketId=" << id() 
+            PLOG(ERROR) << "Fail to add SocketId=" << id()
                         << " into EventDispatcher";
             _fd.store(-1, butil::memory_order_release);
             return -1;
@@ -652,7 +689,7 @@ int Socket::Create(const SocketOptions& options, SocketId* id) {
     if (m->ResetFileDescriptor(options.fd) != 0) {
         const int saved_errno = errno;
         PLOG(ERROR) << "Fail to ResetFileDescriptor";
-        m->SetFailed(saved_errno, "Fail to ResetFileDescriptor: %s", 
+        m->SetFailed(saved_errno, "Fail to ResetFileDescriptor: %s",
                      berror(saved_errno));
         return -1;
     }
@@ -678,7 +715,7 @@ int Socket::WaitAndReset(int32_t expected_nref) {
                 return -1;
             }
         } else if (NRefOfVRef(vref) < expected_nref) {
-            RPC_VLOG << "SocketId=" << _this_id 
+            RPC_VLOG << "SocketId=" << _this_id
                      << " was abandoned during health checking";
             return -1;
         } else {
@@ -701,7 +738,7 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     if (_ssl_session) {
         SSL_free(_ssl_session);
         _ssl_session = NULL;
-    }        
+    }
     _ssl_state = SSL_UNKNOWN;
     _nevent.store(0, butil::memory_order_relaxed);
     // parsing_context is very likely to be associated with the fd,
@@ -743,7 +780,7 @@ void Socket::Revive() {
     uint64_t vref = _versioned_ref.load(butil::memory_order_relaxed);
     while (1) {
         CHECK_EQ(id_ver + 1, VersionOfVRef(vref));
-        
+
         int32_t nref = NRefOfVRef(vref);
         if (nref <= 1) {
             CHECK_EQ(1, nref);
@@ -832,7 +869,7 @@ int Socket::SetFailed(int error_code, const char* error_fmt, ...) {
             _error_code = error_code;
             _error_text = error_text;
             pthread_mutex_unlock(&_id_wait_list_mutex);
-            
+
             // Do health-checking even if we're not connected before, needed
             // by Channel to revive never-connected socket when server side
             // comes online.
@@ -981,7 +1018,7 @@ void Socket::OnRecycle() {
 
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
-    
+
     bthread_id_list_destroy(&_id_wait_list);
 
     if (_ssl_session) {
@@ -990,7 +1027,7 @@ void Socket::OnRecycle() {
     }
 
     _ssl_ctx = NULL;
-    
+
     delete _pipeline_q;
     _pipeline_q = NULL;
 
@@ -1007,7 +1044,7 @@ void Socket::OnRecycle() {
             ptr->ReleaseAdditionalReference();
         }
     }
-    
+
     g_vars->nsocket << -1;
 }
 
@@ -1122,7 +1159,7 @@ int Socket::Connect(const timespec* abstime,
     CHECK_EQ(0, butil::make_close_on_exec(sockfd));
     // We need to do async connect (to manage the timeout by ourselves).
     CHECK_EQ(0, butil::make_non_blocking(sockfd));
-    
+
     struct sockaddr_in serv_addr;
     bzero((char*)&serv_addr, sizeof(serv_addr));
     serv_addr.sin_family = AF_INET;
@@ -1170,7 +1207,7 @@ int Socket::Connect(const timespec* abstime,
                          (int)sockfd, berror(saved_errno));
             return -1;
         }
-        
+
         // Register a timer for EpollOutRequest. Note that the timeout
         // callback has no race with the one above as both of them try
         // to `SetFailed' `connect_id' while only one of them can succeed
@@ -1187,7 +1224,7 @@ int Socket::Connect(const timespec* abstime,
                 return -1;
             }
         }
-        
+
     } else {
         if (WaitEpollOut(sockfd, false, abstime) != 0) {
             PLOG(WARNING) << "Fail to wait EPOLLOUT of fd=" << sockfd;
@@ -1200,14 +1237,14 @@ int Socket::Connect(const timespec* abstime,
     return sockfd.release();
 }
 
-int Socket::CheckConnected(int sockfd) {    
+int Socket::CheckConnected(int sockfd) {
     if (sockfd == STREAM_FAKE_FD) {
         return 0;
     }
     int err = 0;
     socklen_t errlen = sizeof(err);
     if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0) {
-        PLOG(ERROR) << "Fail to getsockopt of fd=" << sockfd; 
+        PLOG(ERROR) << "Fail to getsockopt of fd=" << sockfd;
         return -1;
     }
     if (err != 0) {
@@ -1249,7 +1286,7 @@ int Socket::ConnectIfNot(const timespec* abstime, WriteRequest* req) {
         }
     }
     s.release();
-    return 1;    
+    return 1;
 }
 
 int Socket::HandleEpollOut(SocketId id) {
@@ -1267,11 +1304,11 @@ int Socket::HandleEpollOut(SocketId id) {
     if (req != NULL) {
         return s->HandleEpollOutRequest(0, req);
     }
-    
+
     // Currently `WaitEpollOut' needs `_epollout_butex'
     // TODO(jiangrujie): Remove this in the future
     s->_epollout_butex->fetch_add(1, butil::memory_order_relaxed);
-    bthread::butex_wake_except(s->_epollout_butex, 0);  
+    bthread::butex_wake_except(s->_epollout_butex, 0);
     return 0;
 }
 
@@ -1388,7 +1425,7 @@ void Socket::CheckConnectedAndKeepWrite(int fd, int err, void* data) {
         AfterAppConnected(err, req);
     }
 }
-     
+
 inline int SetError(bthread_id_t id_wait, int ec) {
     if (id_wait != INVALID_BTHREAD_ID) {
         bthread_id_error(id_wait, ec);
@@ -1482,11 +1519,11 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
             return rc;
         }
     }
-    
+
     if (!opt.ignore_eovercrowded && _overcrowded) {
         return SetError(opt.id_wait, EOVERCROWDED);
     }
-    
+
     WriteRequest* req = butil::get_object<WriteRequest>();
     if (!req) {
         return SetError(opt.id_wait, ENOMEM);
@@ -1521,7 +1558,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
 
     // We've got the right to write.
     req->next = NULL;
-    
+
     // Connect to remote_side() if not.
     int ret = ConnectIfNot(opt.abstime, req);
     if (ret < 0) {
@@ -1538,13 +1575,13 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // which is assumed to run before any SocketMessage.AppendAndDestroySelf()
     // in some protocols(namely RTMP).
     req->Setup(this);
-    
+
     if (ssl_state() != SSL_OFF) {
         // Writing into SSL may block the current bthread, always write
         // in the background.
         goto KEEPWRITE_IN_BACKGROUND;
     }
-    
+
     // Write once in the calling thread. If the write is not complete,
     // continue it in KeepWrite thread.
     if (_conn) {
@@ -1559,7 +1596,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
             saved_errno = errno;
             // EPIPE is common in pooled connections + backup requests.
             PLOG_IF(WARNING, errno != EPIPE) << "Fail to write into " << *this;
-            SetFailed(saved_errno, "Fail to write into %s: %s", 
+            SetFailed(saved_errno, "Fail to write into %s: %s",
                       description().c_str(), berror(saved_errno));
             goto FAIL_TO_WRITE;
         }
@@ -1784,7 +1821,7 @@ int Socket::SSLHandshake(int fd, bool server_mode) {
                 return -1;
             }
             break;
- 
+
         default: {
             const unsigned long e = ERR_get_error();
             if (ssl_error == SSL_ERROR_ZERO_RETURN || e == 0) {
@@ -1825,7 +1862,7 @@ ssize_t Socket::DoRead(size_t size_hint) {
         case SSL_CONNECTED:
             CHECK(false) << "Impossible to reach here";
             break;
-            
+
         case SSL_OFF:
             break;
         }
@@ -1841,12 +1878,12 @@ ssize_t Socket::DoRead(size_t size_hint) {
     switch (ssl_error) {
     case SSL_ERROR_NONE:  // `nr' > 0
         break;
-            
+
     case SSL_ERROR_WANT_READ:
         // Regard this error as EAGAIN
         errno = EAGAIN;
         break;
-            
+
     case SSL_ERROR_WANT_WRITE:
         // Disable renegotiation
         errno = EPROTO;
@@ -1893,7 +1930,7 @@ int Socket::FightAuthentication(int* auth_error) {
 }
 
 void Socket::SetAuthentication(int error_code) {
-    uint64_t expected = 0;       
+    uint64_t expected = 0;
     // `bthread_id_destroy' has release fence to prevent this CAS being
     // reordered after it.
     if (_auth_flag_error.compare_exchange_strong(
@@ -2242,12 +2279,12 @@ void Socket::ResetAllStreams() {
     _stream_mutex.lock();
     if (_stream_set != NULL) {
         // Not delete _stream_set because there are likely more streams added
-        // after reviving if the Socket is still in use, or it is to be deleted in 
+        // after reviving if the Socket is still in use, or it is to be deleted in
         // OnRecycle()
         saved_stream_set.swap(*_stream_set);
     }
     _stream_mutex.unlock();
-    for (std::set<StreamId>::const_iterator 
+    for (std::set<StreamId>::const_iterator
             it = saved_stream_set.begin(); it != saved_stream_set.end(); ++it) {
         Stream::SetFailed(*it);
     }
@@ -2312,6 +2349,7 @@ inline int SocketPool::GetSocket(SocketUniquePtr* ptr) {
             // Not address inside the lock since at most time the pooled socket
             // is likely to be valid.
             if (Socket::Address(sid, ptr) == 0) {
+                LOG(INFO) << "get socket " << sid;
                 _numinflight.fetch_add(1, butil::memory_order_relaxed);
                 return 0;
             }
@@ -2323,6 +2361,7 @@ inline int SocketPool::GetSocket(SocketUniquePtr* ptr) {
     if (get_client_side_messenger()->Create(opt, &sid) == 0 &&
         Socket::Address(sid, ptr) == 0) {
         _numinflight.fetch_add(1, butil::memory_order_relaxed);
+        LOG(INFO) << "create socket " << sid;
         return 0;
     }
     return -1;
@@ -2336,6 +2375,7 @@ inline void SocketPool::ReturnSocket(Socket* sock) {
     if (_numfree.fetch_add(1, butil::memory_order_relaxed) <
         connection_pool_size) {
         const SocketId sid = sock->id();
+        LOG(INFO) << "return socket " << sid;
         BAIDU_SCOPED_LOCK(_mutex);
         _pool.push_back(sid);
     } else {
@@ -2348,7 +2388,7 @@ inline void SocketPool::ReturnSocket(Socket* sock) {
 
 inline void SocketPool::ListSockets(std::vector<SocketId>* out, size_t max_count) {
     out->clear();
-    // NOTE: size() of vector is thread-unsafe and may return a very 
+    // NOTE: size() of vector is thread-unsafe and may return a very
     // large value during resizing.
     _mutex.lock();
     size_t expected_size = _pool.size();
@@ -2368,6 +2408,175 @@ inline void SocketPool::ListSockets(std::vector<SocketId>* out, size_t max_count
         }
     }
     _mutex.unlock();
+}
+
+inline SocketMultiPool::SocketMultiPool(const SocketOptions& opt)
+    : _options(opt)
+    , _remote_side(opt.remote_side)
+    , _numfree(0)
+    , _numinflight(0)
+    , _num_created(0)
+    , _rpc_count(0)
+    , _lightest_sid(-1) {
+}
+
+inline SocketMultiPool::~SocketMultiPool() {
+    for (std::vector<SocketId>::iterator it = _multiple.begin();
+        it != _multiple.end(); ++it) {
+        SocketUniquePtr ptr;
+        if (Socket::Address(*it, &ptr) == 0) {
+            ptr->ReleaseAdditionalReference();
+        }
+    }
+    LOG(INFO) << "destroy SocketMultiPool";
+}
+
+inline int SocketMultiPool::GetSocket(SocketUniquePtr* ptr) {
+    _rpc_count.fetch_add(1, butil::memory_order_relaxed);
+    SocketId lsid = _lightest_sid.load(butil::memory_order_acquire);
+    SocketUniquePtr lptr = NULL;
+    SocketId sid;
+    if (lsid == -1) {
+        BAIDU_SCOPED_LOCK(_mutex);
+        lsid = _lightest_sid.load(butil::memory_order_acquire);
+        SocketOptions opt = _options;
+        opt.health_check_interval_s = -1;
+        if (lsid == -1 && get_client_side_messenger()->Create(opt, &sid) == 0 &&
+            Socket::Address(sid, ptr) == 0) {
+            _num_created.fetch_add(1, butil::memory_order_relaxed);
+            _numinflight.fetch_add(1, butil::memory_order_relaxed);
+            LOG(INFO) << "create multi socket " << sid;
+            (*ptr)->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
+            // 更新_lightest_sid
+            _lightest_sid.compare_exchange_strong(lsid, sid, butil::memory_order_relaxed);
+            _multiple.push_back(sid);
+            return 0;
+        }
+    }
+    // 先检查_lightest_sid的负载是否小于threshold，如果小于保持在_lightest_sid发送请求
+    if (Socket::Address(lsid, &lptr) == 0) {
+        if (lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed) < FLAGS_gap_threshold_for_multiple_connections) {
+            LOG(INFO) << "use multi socket " << lsid << " ref " << lptr->_rpc_count.load(butil::memory_order_acquire);
+            ptr->reset(lptr.release());
+            return 0;
+        }
+        lptr->_rpc_count.fetch_sub(1, butil::memory_order_relaxed);
+    }
+    // 如果有负载为0的连接，弹出一个使用
+    if (_numfree.fetch_sub(1, butil::memory_order_relaxed) > 0) {
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            sid = _free_pool.back();
+            _free_pool.pop_back();
+        }
+        if (Socket::Address(sid, ptr) == 0) {
+            LOG(INFO) << "get multi socket " << sid;
+            (*ptr)->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
+            _numinflight.fetch_add(1, butil::memory_order_relaxed);
+            // 更新当前_lightest_sid
+            _lightest_sid.compare_exchange_strong(lsid, sid, butil::memory_order_relaxed);
+            return 0;
+        }
+    } else {
+        _numfree.fetch_add(1, butil::memory_order_relaxed);
+    }
+
+    // 如果连接未建满，创建一个新的连接
+    if (_num_created.fetch_add(1, butil::memory_order_relaxed) < FLAGS_max_connection_multiple_size) {
+        SocketOptions opt = _options;
+        opt.health_check_interval_s = -1;
+        if (get_client_side_messenger()->Create(opt, &sid) == 0 &&
+            Socket::Address(sid, ptr) == 0) {
+            _numinflight.fetch_add(1, butil::memory_order_relaxed);
+            LOG(INFO) << "create multi socket " << sid;
+            (*ptr)->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
+            // 更新_lightest_sid
+            _lightest_sid.compare_exchange_strong(lsid, sid, butil::memory_order_relaxed);
+            BAIDU_SCOPED_LOCK(_mutex);
+            _multiple.push_back(sid);
+            return 0;
+        }
+    }
+    _num_created.fetch_sub(1, butil::memory_order_relaxed);
+
+    // 保持在_lightest_sid上发送请求，在burst的情况下，瞬间可能有多个连接在上面发送。
+    // 可以比较当前的rpc_count均值来避免连接过大。
+    if (lptr) {
+        uint64_t load = lptr->_rpc_count.load(butil::memory_order_acquire);
+        // _lightest_sid的负载超过2 * Av_load+threshold(平均负载的2倍加threshold)
+        // 这边条件应该较严格，防止经常跑进这个逻辑
+        LOG(INFO) << "load "<< load << " _num_created " << _num_created << " check " << ((load - FLAGS_gap_threshold_for_multiple_connections) * _num_created) << " > " << 2 * _rpc_count;
+        if ((lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed) - FLAGS_gap_threshold_for_multiple_connections) * _num_created > (2 * _rpc_count)) {
+            lptr->_rpc_count.fetch_sub(1, butil::memory_order_relaxed);
+            // 随机遍历选择一个小于平均负载的sid
+            SocketUniquePtr rand_ptr;
+            {
+                BAIDU_SCOPED_LOCK(_mutex);
+                for (const auto& sid : _multiple) {
+                    if ((Socket::Address(sid, &rand_ptr) == 0) &&
+                        (rand_ptr->_rpc_count.load(butil::memory_order_acquire) < _rpc_count / _num_created)) {
+                        // 更新_lightest_sid
+                        if ((lptr->_rpc_count.load(butil::memory_order_acquire) >
+                            rand_ptr->_rpc_count.load(butil::memory_order_acquire)) &&
+                            _lightest_sid.compare_exchange_strong(lsid, sid, butil::memory_order_relaxed)) {
+                            rand_ptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
+                            LOG(INFO) << "rand reuse multi socket " << sid << " ref " << rand_ptr->_rpc_count;
+                            ptr->reset(rand_ptr.release());
+                            return 0;
+                        }
+                    }
+                    LOG(INFO) << "socket "<< sid << " count "  << rand_ptr->_rpc_count.load(butil::memory_order_acquire) <<
+                             " avg " << (_rpc_count / _num_created) << " _rpc_count " << _rpc_count << " _num_created " << _num_created;
+                }
+                lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
+            }
+        }
+        // 否则保持_lightest_sid
+        LOG(INFO) << "reuse multi socket " << lsid << " ref " << lptr->_rpc_count;
+        ptr->reset(lptr.release());
+        return 0;
+    }
+    return -1;
+}
+
+inline void SocketMultiPool::ReturnSocket(Socket* sock) {
+    // 总rpc_cout减一
+    _rpc_count.fetch_sub(1, butil::memory_order_relaxed);
+    // 当前连接的rpc_cout减一
+    uint32_t load = sock->_rpc_count.fetch_sub(1, butil::memory_order_relaxed);
+    SocketId id = sock->id();
+    LOG(INFO) << "return multi socket " << id;
+    SocketId min_sid = _lightest_sid.load(butil::memory_order_acquire);
+    if (id == min_sid) {
+        return;
+    }
+
+    // 如果该连接的rpc_cout 与_lightest_sid的差值大于threshold 则更新_lightest_sid。
+    // 目的防止颠簸，没有必要负载小于就更新
+    for(;;) {
+        SocketUniquePtr ptr;
+        if (Socket::Address(min_sid, &ptr) != 0) {
+            break;
+        }
+        if (sock->_rpc_count.load(butil::memory_order_acquire) + FLAGS_gap_threshold_for_multiple_connections >=
+            ptr->_rpc_count.load(butil::memory_order_acquire)) {
+            break;
+        }
+        if (_lightest_sid.compare_exchange_strong(
+            min_sid, id, butil::memory_order_relaxed)) {
+            return;
+        }
+    }
+
+    // 如果没有更新成功，且负载为0，保存到free队列中去。
+    load--;
+    if ((load == 0) && sock->_rpc_count.load(butil::memory_order_acquire) == 0) {
+        _numfree.fetch_add(1, butil::memory_order_relaxed);
+        BAIDU_SCOPED_LOCK(_mutex);
+        _free_pool.push_back(id);
+        LOG(INFO) << "add multi socket " << id << " to free";
+    }
+    return;
 }
 
 Socket::SharedPart* Socket::GetOrNewSharedPartSlower() {
@@ -2437,6 +2646,73 @@ int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
     return 0;
 }
 
+int Socket::GetMultiPooledSocket(SocketUniquePtr* pooled_socket) {
+    if (pooled_socket == NULL) {
+        LOG(ERROR) << "pooled_socket is NULL";
+        return -1;
+    }
+    SharedPart* main_sp = GetOrNewSharedPart();
+    if (main_sp == NULL) {
+        LOG(ERROR) << "_shared_part is NULL";
+        return -1;
+    }
+    // Create socket_pool optimistically.
+    SocketMultiPool* socket_pool = main_sp->multi_socket_pool.load(butil::memory_order_consume);
+    if (socket_pool == NULL) {
+        SocketOptions opt;
+        opt.remote_side = remote_side();
+        opt.user = user();
+        opt.on_edge_triggered_events = _on_edge_triggered_events;
+        opt.initial_ssl_ctx = _ssl_ctx;
+        opt.keytable_pool = _keytable_pool;
+        opt.app_connect = _app_connect;
+        socket_pool = new SocketMultiPool(opt);
+        SocketMultiPool* expected = NULL;
+        if (!main_sp->multi_socket_pool.compare_exchange_strong(
+                expected, socket_pool, butil::memory_order_acq_rel)) {
+            delete socket_pool;
+            CHECK(expected);
+            socket_pool = expected;
+        }
+    }
+    if (socket_pool->GetSocket(pooled_socket) != 0) {
+        return -1;
+    }
+    (*pooled_socket)->ShareStats(this);
+    CHECK((*pooled_socket)->parsing_context() == NULL)
+        << "context=" << (*pooled_socket)->parsing_context()
+        << " is not NULL when " << *(*pooled_socket) << " is got from"
+        " SocketPool, the protocol implementation is buggy";
+    return 0;
+}
+
+int Socket::ReturnToMultiPool() {
+    SharedPart* sp = GetOrNewSharedPart();
+    if (sp == NULL) {
+        LOG(ERROR) << "_shared_part is NULL, sock " << id();
+        SetFailed(EINVAL, "_shared_part is NULL");
+        return -1;
+    }
+    SocketMultiPool* pool = sp->multi_socket_pool.load(butil::memory_order_consume);
+    if (pool == NULL) {
+        LOG(ERROR) << "_shared_part->socket_pool is NULL, sock " << id();
+        SetFailed(EINVAL, "_shared_part->socket_pool is NULL");
+        sp->RemoveRefManually();
+        return -1;
+    }
+    CHECK(parsing_context() == NULL)
+        << "context=" << parsing_context() << " is not released when "
+        << *this << " is returned to SocketPool, the protocol "
+        "implementation is buggy";
+    // NOTE: be careful with the sequence.
+    // - related fields must be reset before returning to pool
+    // - sp must be released after returning to pool because it owns pool
+    _connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
+    _controller_released_socket.store(false, butil::memory_order_relaxed);
+    pool->ReturnSocket(this);
+    return 0;
+}
+
 int Socket::ReturnToPool() {
     SharedPart* sp = _shared_part.exchange(NULL, butil::memory_order_acquire);
     if (sp == NULL) {
@@ -2499,7 +2775,7 @@ bool Socket::GetPooledSocketStats(int* numfree, int* numinflight) {
     *numinflight = pool->_numinflight.load(butil::memory_order_relaxed);
     return true;
 }
-    
+
 int Socket::GetShortSocket(SocketUniquePtr* short_socket) {
     if (short_socket == NULL) {
         LOG(ERROR) << "short_socket is NULL";
@@ -2611,6 +2887,8 @@ void Socket::OnProgressiveReadCompleted() {
              true, butil::memory_order_relaxed))) {
         if (_connection_type_for_progressive_read == CONNECTION_TYPE_POOLED) {
             ReturnToPool();
+        } if (_connection_type_for_progressive_read == CONNECTION_TYPE_MULTI) {
+            ReturnToMultiPool();
         } else if (_connection_type_for_progressive_read == CONNECTION_TYPE_SHORT) {
             SetFailed(EUNUSED, "[%s]Close short connection", __FUNCTION__);
         }
