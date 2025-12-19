@@ -109,6 +109,7 @@ inline int Socket::Dereference() {
                     butil::memory_order_acquire,
                     butil::memory_order_relaxed)) {
                 OnRecycle();
+                LOG(INFO) << "free socket " << id;
                 return_resource(SlotOfSocketId(id));
                 return 1;
             }

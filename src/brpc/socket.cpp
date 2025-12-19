@@ -841,6 +841,7 @@ int Socket::isolated_times() const {
 }
 
 int Socket::SetFailed(int error_code, const char* error_fmt, ...) {
+    LOG(INFO) << "Socket1[" << *this << "] SetFailed";
     if (error_code == 0) {
         CHECK(false) << "error_code is 0";
         error_code = EFAILEDSOCKET;
@@ -2456,7 +2457,7 @@ inline int SocketMultiPool::GetSocket(SocketUniquePtr* ptr) {
     // 先检查_lightest_sid的负载是否小于threshold，如果小于保持在_lightest_sid发送请求
     if (Socket::Address(lsid, &lptr) == 0) {
         if (lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed) < FLAGS_gap_threshold_for_multiple_connections) {
-            LOG(INFO) << "use multi socket " << lsid << " ref " << lptr->_rpc_count.load(butil::memory_order_acquire);
+            // LOG(INFO) << "use multi socket " << lsid << " ref " << lptr->_rpc_count.load(butil::memory_order_acquire);
             ptr->reset(lptr.release());
             return 0;
         }
@@ -2470,7 +2471,7 @@ inline int SocketMultiPool::GetSocket(SocketUniquePtr* ptr) {
             _free_pool.pop_back();
         }
         if (Socket::Address(sid, ptr) == 0) {
-            LOG(INFO) << "get multi socket " << sid;
+            // LOG(INFO) << "get multi socket " << sid;
             (*ptr)->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
             _numinflight.fetch_add(1, butil::memory_order_relaxed);
             // 更新当前_lightest_sid
@@ -2505,8 +2506,8 @@ inline int SocketMultiPool::GetSocket(SocketUniquePtr* ptr) {
         uint64_t load = lptr->_rpc_count.load(butil::memory_order_acquire);
         // _lightest_sid的负载超过2 * Av_load+threshold(平均负载的2倍加threshold)
         // 这边条件应该较严格，防止经常跑进这个逻辑
-        LOG(INFO) << "load "<< load << " _num_created " << _num_created << " check " << ((load - FLAGS_gap_threshold_for_multiple_connections) * _num_created) << " > " << 2 * _rpc_count;
-        if ((lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed) - FLAGS_gap_threshold_for_multiple_connections) * _num_created > (2 * _rpc_count)) {
+        // LOG(INFO) << "load "<< load << " _num_created " << _num_created << " check > " << 2 * _rpc_count / _num_created + FLAGS_gap_threshold_for_multiple_connections;
+        if (lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed) > ((2 * _rpc_count / _num_created) + FLAGS_gap_threshold_for_multiple_connections)) {
             lptr->_rpc_count.fetch_sub(1, butil::memory_order_relaxed);
             // 随机遍历选择一个小于平均负载的sid
             SocketUniquePtr rand_ptr;
@@ -2520,19 +2521,19 @@ inline int SocketMultiPool::GetSocket(SocketUniquePtr* ptr) {
                             rand_ptr->_rpc_count.load(butil::memory_order_acquire)) &&
                             _lightest_sid.compare_exchange_strong(lsid, sid, butil::memory_order_relaxed)) {
                             rand_ptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
-                            LOG(INFO) << "rand reuse multi socket " << sid << " ref " << rand_ptr->_rpc_count;
+                            // LOG(INFO) << "rand reuse multi socket " << sid << " ref " << rand_ptr->_rpc_count;
                             ptr->reset(rand_ptr.release());
                             return 0;
                         }
                     }
-                    LOG(INFO) << "socket "<< sid << " count "  << rand_ptr->_rpc_count.load(butil::memory_order_acquire) <<
-                             " avg " << (_rpc_count / _num_created) << " _rpc_count " << _rpc_count << " _num_created " << _num_created;
+                    // LOG(INFO) << "socket "<< sid << " count "  << rand_ptr->_rpc_count.load(butil::memory_order_acquire) <<
+                    //          " avg " << (_rpc_count / _num_created) << " _rpc_count " << _rpc_count << " _num_created " << _num_created;
                 }
                 lptr->_rpc_count.fetch_add(1, butil::memory_order_relaxed);
             }
         }
         // 否则保持_lightest_sid
-        LOG(INFO) << "reuse multi socket " << lsid << " ref " << lptr->_rpc_count;
+        // LOG(INFO) << "reuse multi socket " << lsid << " ref " << lptr->_rpc_count;
         ptr->reset(lptr.release());
         return 0;
     }
@@ -2545,7 +2546,7 @@ inline void SocketMultiPool::ReturnSocket(Socket* sock) {
     // 当前连接的rpc_cout减一
     uint32_t load = sock->_rpc_count.fetch_sub(1, butil::memory_order_relaxed);
     SocketId id = sock->id();
-    LOG(INFO) << "return multi socket " << id;
+    // LOG(INFO) << "return multi socket " << id;
     SocketId min_sid = _lightest_sid.load(butil::memory_order_acquire);
     if (id == min_sid) {
         return;
@@ -2574,7 +2575,7 @@ inline void SocketMultiPool::ReturnSocket(Socket* sock) {
         _numfree.fetch_add(1, butil::memory_order_relaxed);
         BAIDU_SCOPED_LOCK(_mutex);
         _free_pool.push_back(id);
-        LOG(INFO) << "add multi socket " << id << " to free";
+        // LOG(INFO) << "add multi socket " << id << " to free";
     }
     return;
 }

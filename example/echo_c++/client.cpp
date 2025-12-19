@@ -25,7 +25,7 @@
 
 DEFINE_string(attachment, "", "Carry this along with requests");
 DEFINE_string(protocol, "baidu_std", "Protocol type. Defined in src/brpc/options.proto");
-DEFINE_string(connection_type, "multi", "Connection type. Available values: single, pooled, short");
+DEFINE_string(connection_type, "pooled", "Connection type. Available values: single, pooled, short");
 DEFINE_string(server, "0.0.0.0:8000", "IP Address of server");
 DEFINE_string(load_balancer, "", "The algorithm for load balancing");
 DEFINE_int32(timeout_ms, 100, "RPC timeout in milliseconds");
@@ -37,6 +37,53 @@ DECLARE_int32(max_connection_pool_size);
 DECLARE_int32(max_connection_multiple_size);
 DECLARE_int32(gap_threshold_for_multiple_connections);
 } // namespace brpc
+
+#define VOS_MILLSECOND_PER_SECOND 1000        /* 定义每秒钟多少个毫秒 */
+#define VOS_MICROSECOND_PER_MILLSECOND 1000   /* 定义每毫秒钟多少个微秒 */
+#define VOS_NANOSECOND_PER_MICROSECOND 1000   /* 定义每微秒多少个纳秒 */
+#define THREAD_NUM 20
+#define MSG_NUM 1000
+butil::atomic<uint32_t> g_rspNum(0);
+
+/* 获取当前系统时间戳 */
+uint64_t PT_GetTimeUs(void)
+{
+    struct timespec stTp;
+    uint64_t ullRet;
+
+    clock_gettime(CLOCK_MONOTONIC, &stTp);
+    ullRet = ((uint64_t)stTp.tv_sec * VOS_MILLSECOND_PER_SECOND * VOS_MICROSECOND_PER_MILLSECOND) +
+        ((uint64_t)stTp.tv_nsec / VOS_NANOSECOND_PER_MICROSECOND);
+
+    return ullRet;
+}
+
+void PtResultOutputPrint(uint64_t startTime, uint64_t endTime)
+{
+    float useSpend = (endTime - startTime) / (float)VOS_NANOSECOND_PER_MICROSECOND;
+    float result = THREAD_NUM * MSG_NUM / useSpend;
+    std::cout << "Result: thread(" << THREAD_NUM << "), msg num(" << MSG_NUM << "), " << result <<
+        "kops" << std::endl;
+    return;
+}
+
+void HandleEchoResponse(
+        brpc::Controller* cntl,
+        example::EchoResponse* response) {
+    // std::unique_ptr makes sure cntl/response will be deleted before returning.
+    std::unique_ptr<brpc::Controller> cntl_guard(cntl);
+    std::unique_ptr<example::EchoResponse> response_guard(response);
+
+    if (cntl->Failed()) {
+        LOG(WARNING) << "Fail to send EchoRequest, " << cntl->ErrorText();
+        return;
+    }
+    g_rspNum.fetch_add(1, butil::memory_order_relaxed);
+    LOG(INFO) << "Received response from " << cntl->remote_side()
+        << ": " << response->message() << " (attached="
+        << cntl->response_attachment() << ")"
+        << " latency=" << cntl->latency_us() << "us";
+}
 
 void* sync_call_thread(void* arg) {
     // A Channel represents a communication line to a Server. Notice that
@@ -60,39 +107,46 @@ void* sync_call_thread(void* arg) {
 
     // Send a request and wait for the response every 1 second.
     int log_id = 0;
-    while (!brpc::IsAskedToQuit()) {
+    for (int i = 0; i < MSG_NUM; i++) {
         // We will receive response synchronously, safe to put variables
         // on stack.
         example::EchoRequest request;
-        example::EchoResponse response;
-        brpc::Controller cntl;
+        example::EchoResponse* response = new example::EchoResponse();
+        brpc::Controller* cntl = new brpc::Controller();
 
         request.set_message("hello world");
 
-        cntl.set_log_id(log_id ++);  // set by user
+        cntl->set_log_id(log_id ++);  // set by user
         // Set attachment which is wired to network directly instead of
         // being serialized into protobuf messages.
-        cntl.request_attachment().append(FLAGS_attachment);
+        cntl->request_attachment().append(FLAGS_attachment);
 
         // Because `done'(last parameter) is NULL, this function waits until
         // the response comes back or error occurs(including timedout).
-        stub.Echo(&cntl, &request, &response, NULL);
-        if (!cntl.Failed()) {
+        google::protobuf::Closure* done = brpc::NewCallback(
+            &HandleEchoResponse, cntl, response);
+        stub.Echo(cntl, &request, response, done);
+        // if (!cntl->Failed()) {
             // LOG(INFO) << "Received response from " << cntl.remote_side()
             //     << " to " << cntl.local_side()
             //     << ": " << response.message() << " (attached="
             //     << cntl.response_attachment() << ")"
             //     << " latency=" << cntl.latency_us() << "us";
-        } else {
-            LOG(WARNING) << cntl.ErrorText();
-        }
-        usleep(FLAGS_interval_ms * 1000L);
+        // } else {
+        //     std::cout << "ERROR" << std::endl;
+        //     LOG(WARNING) << cntl.ErrorText();
+        // }
+        sleep(1);
     }
+    while (g_rspNum != THREAD_NUM * MSG_NUM) {
+        usleep(100);
+    }
+    std::cout << "Finish" << std::endl;
     return NULL;
 }
 
 int main(int argc, char* argv[]) {
-    brpc::FLAGS_max_connection_pool_size = 10;
+    brpc::FLAGS_max_connection_pool_size = 5;
     brpc::FLAGS_max_connection_multiple_size = 5;
     brpc::FLAGS_gap_threshold_for_multiple_connections = 3;
     // Parse gflags. We recommend you to use gflags as well.
@@ -101,19 +155,23 @@ int main(int argc, char* argv[]) {
     // logging::LoggingSettings settings;
     // settings.logging_dest = logging::LOG_TO_NONE;
     // InitLogging(settings);
+    std::cout << "Start" << std::endl;
 
     int ret;
-    std::vector<pthread_t> ttid(20);
-    for (int i = 0; i < 20; i++) {
+    std::vector<pthread_t> ttid(THREAD_NUM);
+    uint64_t startTime = PT_GetTimeUs();
+    for (int i = 0; i < THREAD_NUM; i++) {
         if ((ret = pthread_create(&ttid[i], NULL, sync_call_thread, NULL)) != 0) {
             LOG(ERROR) << "Fail to create sending threads";
             return -1;
         }
     }
 
-    while (!brpc::IsAskedToQuit()) {
-        sleep(1);
+    for (int i = 0; i < THREAD_NUM; i++) {
+        pthread_join(ttid[i], NULL);
     }
+    uint64_t endTime = PT_GetTimeUs();
+    PtResultOutputPrint(startTime, endTime);
 
     LOG(INFO) << "EchoClient is going to quit";
     return 0;
